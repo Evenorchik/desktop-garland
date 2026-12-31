@@ -85,7 +85,8 @@ function Save-Change {
 }
 function Open-Signal([string]$name) {
     $created = $false
-    New-Object Threading.EventWaitHandle($false, [Threading.EventResetMode]::AutoReset, "Local\Garland.$name", [ref]$created)
+    $kind = if ($name -eq 'Ready') { 'ManualReset' } else { 'AutoReset' }       # "ready" stays on while the garland is up
+    New-Object Threading.EventWaitHandle($false, [Threading.EventResetMode]$kind, "Local\Garland.$name", [ref]$created)
 }
 function Test-Running {
     $m = $null
@@ -99,7 +100,11 @@ if (-not $run -and -not $shot) {
     $up = Test-Running
     if ($command -eq 'status') { if ($up) { 'The garland is up.' } else { 'The garland is down.' }; exit 0 }
     if ($command -eq 'stop') {
-        if ($up) { [void](Open-Signal 'Quit').Set(); 'The garland is taken down.' } else { 'The garland is not up.' }
+        if (-not $up) { 'The garland is not up.'; exit 0 }
+        [void](Open-Signal 'Quit').Set()
+        for ($i = 0; $i -lt 50 -and (Test-Running); $i++) { Start-Sleep -Milliseconds 100 }     # the lights fade out first
+        if (Test-Running) { Write-Host "The garland does not answer. Details: $logFile"; exit 1 }
+        'The garland is taken down.'
         exit 0
     }
     $changed = Save-Change
@@ -109,7 +114,6 @@ if (-not $run -and -not $shot) {
         exit 0
     }
     $ready = Open-Signal 'Ready'
-    [void]$ready.Reset()
     $a = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" --run"
     if ($testSeconds) { $a += " --test-seconds $testSeconds" }
     $p = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru
@@ -119,7 +123,7 @@ if (-not $run -and -not $shot) {
             if ($command -eq 'panel') { [void](Open-Signal 'Panel').Set() }
             exit 0
         }
-        if ($p.HasExited) { break }
+        if ($p.HasExited -and -not (Test-Running)) { break }      # started twice: wait for the first one
     }
     Write-Host "The garland did not start. Details: $logFile"
     exit 1
@@ -622,7 +626,7 @@ namespace Garland
                 float side = Math.Abs(q[3]) < 0.75f ? 0 : q[0] < W / 2 ? -1 : 1;                  // on the sides the bulbs look inwards and down
                 Add(q[0], q[1], side * ((i & 1) == 0 ? 0.95f : 0.35f) + Jitter(i)); if (side == 0) low = Math.Max(low, q[1]); i++;
             }
-            float h = Math.Min(H, low + (Sprite.Mid + Sprite.Reach) * U + 2), side2 = x0 + amp + (Sprite.Mid + Sprite.Reach) * U, end = Math.Min(H, Lowest() + (Sprite.Mid + Sprite.Reach) * U);
+            float h = (float)Math.Ceiling(Math.Min(H, low + (Sprite.Mid + Sprite.Reach) * U + 2)), side2 = x0 + amp + (Sprite.Mid + Sprite.Reach) * U, end = Math.Min(H, Lowest() + (Sprite.Mid + Sprite.Reach) * U);
             Panes.Add(new RectangleF(0, 0, W, h));
             if (end > h) { Panes.Add(new RectangleF(0, h, side2, end - h)); Panes.Add(new RectangleF(W - side2, h, side2, end - h)); }
         }
@@ -853,7 +857,7 @@ namespace Garland
 
         readonly Settings set; readonly Lights lights; readonly App app;
         public LayeredForm Form; Surface surface; Bitmap still; float scale;
-        float plug, press; int drag = -1; string hot = ""; bool busy; int closedAt; ToolTip tip;
+        float plug, press; int drag = -1; string hot = ""; bool busy; Stopwatch closed; ToolTip tip;
         public bool Visible { get { return Form != null && Form.Visible; } }
 
         public Panel(App a, Settings s, Lights l) { app = a; set = s; lights = l; plug = s.On ? 0 : 1; }
@@ -1143,7 +1147,7 @@ namespace Garland
         public void Open(Point at)
         {
             if (Visible) { Close(); return; }
-            if (Environment.TickCount - closedAt < 250) return;          // the same click that closed it
+            if (closed != null && closed.ElapsedMilliseconds < 250) return;          // the same click that closed it
             Mon m = Mon.At(at);
             float s = Math.Min(m.Scale, Math.Min(m.Work.Height / (float)H, m.Work.Width / (float)W)); SetScale(s);
             if (Form == null)
@@ -1162,7 +1166,8 @@ namespace Garland
             Form.Bounds = new Rectangle(x, y, surface.W, surface.H);
             Render(); Push(); Form.Show(); Native.SetForegroundWindow(Form.Handle); Form.Activate();
         }
-        public void Close() { if (!Visible) return; drag = -1; hot = ""; closedAt = Environment.TickCount; Form.Hide(); }
+        public void Close() { if (!Visible) return; drag = -1; hot = ""; closed = Stopwatch.StartNew(); Form.Hide(); }
+        public void Raise() { if (Visible) Native.SetWindowPos(Form.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); }
         void Push() { if (!surface.Push(Form.Handle, Form.Left, Form.Top)) App.PushErrors++; }
         public void Animate(float dt)
         {
@@ -1221,7 +1226,7 @@ namespace Garland
             lights.Step(0.0001f, total);
             foreach (Strip s in next) { s.Render(); s.Show(); }
             foreach (Strip s in strips) s.Dispose();
-            strips = next;
+            strips = next; panel.Raise();                                 // new windows appear on top of the control box
         }
         static string Describe(List<Mon> mons) { var b = new StringBuilder(); foreach (Mon m in mons) b.Append(m).Append("; "); return b.ToString(); }
 
@@ -1263,7 +1268,7 @@ namespace Garland
                 foreach (Strip s in strips) { s.Covered = FullScreen.Covers(s.Mon.Bounds); s.Show(); }
                 if (now - lastRaise > 3 && !panel.Visible) { lastRaise = now; foreach (Strip s in strips) s.Raise(); }
             }
-            if (Rebuild && now - lastRebuild > 0.12) { Rebuild = false; lastRebuild = now; Build(Mon.All()); }
+            if (Rebuild && now - lastRebuild > 0.12) { Rebuild = false; lastRebuild = now; List<Mon> mons = Mon.All(); if (mons.Count > 0) Build(mons); }
             if (lights.Step(dt, total) || Repaint)
             {
                 Repaint = false;
@@ -1297,7 +1302,7 @@ namespace Garland
                     catch (Exception e) { failed = true; Fail(e); Application.ExitThread(); }
                 };
                 Tick2(); timer.Start(); ready.Set();
-                Application.Run();
+                Application.Run(); ready.Reset();
                 double sec = clock.Elapsed.TotalSeconds;
                 Log(string.Format(CultureInfo.InvariantCulture, "bye: {0:0} s, {1:0.0} fps, {2:0.00} ms a frame, cpu {3:0.0}% of one core, push errors {4}", sec, frames / sec, work * 1000 / Math.Max(1, frames),
                     100 * (Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds - cpu0) / sec, PushErrors));
@@ -1307,7 +1312,7 @@ namespace Garland
         }
         double cpu0;
         void Tick2() { clock.Restart(); last = -1; cpu0 = Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds; Tick(); }
-        static EventWaitHandle Signal(string n) { bool c; return new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\Garland." + n, out c); }
+        static EventWaitHandle Signal(string n) { bool c; return new EventWaitHandle(false, n == "Ready" ? EventResetMode.ManualReset : EventResetMode.AutoReset, "Local\\Garland." + n, out c); }
         static void Fail(Exception e)
         {
             Log("FAILED: " + e);

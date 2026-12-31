@@ -348,7 +348,7 @@ class Shape:
             if not side:
                 low = max(low, q[1])
         room = (MID + REACH) * u
-        h, wide, end = min(self.h, low + room + 2), x0 + amp + room, min(self.h, self.lowest() + room)
+        h, wide, end = math.ceil(min(self.h, low + room + 2)), x0 + amp + room, min(self.h, self.lowest() + room)
         self.panes.append((0, 0, w, h))
         if end > h:
             self.panes += [(0, h, wide, end - h), (w - wide, h, wide, end - h)]
@@ -1029,7 +1029,8 @@ def make_panel_class():
             a = screen.availableGeometry()
             self.k = min(1.0, a.height() / H, a.width() / W)
             self.resize(int(W * self.k), int(H * self.k))
-            x = max(a.left(), min(a.right() - self.width(), at.x() - self.width() // 2))
+            right = a.right() - self.width() - (0 if MAC else 36)      # on X11 the lights of the frame are always on top
+            x = max(a.left(), min(right, at.x() - self.width() // 2))
             y = max(a.top(), min(a.bottom() - self.height(), at.y() if at.y() < a.center().y() else at.y() - self.height()))
             self.move(x, y)
             self.was_active = False
@@ -1335,7 +1336,7 @@ class Garland:
             objc(mac_app(), "setActivationPolicy:", 1, res=ctypes.c_bool, types=[ctypes.c_long])      # no icon in the Dock
         elif self.qt.platformName() == "xcb":
             self.x11 = X11()
-            if not self.x11.composited():
+            if not self.x11.composited() and not os.environ.get("WAYLAND_DISPLAY"):      # Wayland always has one
                 log("FAILED: this desktop has no compositor, so windows cannot be transparent. Turn compositing on in the settings, or start picom.")
                 return 1
         elif self.qt.platformName() == "wayland":
@@ -1465,6 +1466,24 @@ def ask(command):
         return False
 
 
+def take_lock():
+    """The lock is held for as long as a garland is up; None when somebody else holds it."""
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except OSError:
+        lock.close()
+        return None
+
+
+def free():
+    lock = take_lock()
+    if lock:
+        lock.close()
+    return bool(lock)
+
+
 def percent(text):
     n = int(text)
     if not 0 <= n <= 100:
@@ -1508,10 +1527,8 @@ def main():
         make_window_classes()
         return pictures(a.shot)
     if a.run:
-        lock = open(LOCK, "w")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        lock = take_lock()
+        if not lock:
             return 0
         if LOG.exists() and LOG.stat().st_size > 200000:
             LOG.unlink()
@@ -1530,8 +1547,16 @@ def main():
         print("The garland is up." if up else "The garland is down.")
         return 0
     if a.command == "stop":
-        print("The garland is taken down." if up and ask("stop") else "The garland is not up.")
-        return 0
+        if not up or not ask("stop"):
+            print("The garland is not up.")
+            return 0
+        for _ in range(50):                                            # the lights fade out first
+            if free():
+                print("The garland is taken down.")
+                return 0
+            time.sleep(0.1)
+        print(f"The garland does not answer. Log: {LOG}", file=sys.stderr)
+        return 1
 
     s, changed = Settings(SETTINGS), False
     for name, words in (("style", STYLES), ("mode", MODES), ("lang", LANGS)):
@@ -1567,7 +1592,7 @@ def main():
             if a.command == "panel":
                 ask("panel")
             return 0
-        if p.poll() is not None:
+        if p.poll() is not None and (p.returncode or free()):       # started twice: wait for the first one
             break
         time.sleep(0.1)
     print("The garland did not start.", file=sys.stderr)
